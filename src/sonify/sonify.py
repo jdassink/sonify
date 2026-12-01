@@ -64,12 +64,9 @@ TIME_COLOR = 'forestgreen'
 
 
 def sonify(
-    network,
-    station,
-    channel,
+    tr,
     starttime,
     endtime,
-    location='*',
     freqmin=None,
     freqmax=None,
     speed_up_factor=200,
@@ -80,15 +77,19 @@ def sonify(
     db_lim='smart',
     log=False,
     utc_offset=None,
+    save_audio=False,
+    time_oversample=2,
+    freq_oversample=1,
 ):
     r"""
     Produce an animated spectrogram with a soundtrack derived from sped-up
     seismic or infrasound data.
 
     Args:
-        network (str): SEED network code
-        station (str): SEED station code
-        channel (str): SEED channel code
+        tr (:class:`~obspy.core.trace.Trace`): Trace object containing the 
+            seismic or infrasound data. 
+            All preprocessing (e.g., response removal, detrending, tapering) 
+            should be done before calling this function.
         starttime (:class:`~obspy.core.utcdatetime.UTCDateTime`): Start time of
             animation (UTC)
         endtime (:class:`~obspy.core.utcdatetime.UTCDateTime`): End time of
@@ -114,7 +115,18 @@ def sonify(
         log (bool): If `True`, use log scaling for :math:`y`-axis of spectrogram
         utc_offset (int or float): If not `None`, convert UTC time to local time
             using this offset [hours] before plotting
-
+        save_audio (bool): If `True`, save the audio file as a separate WAV file in
+            the output directory. If `False`, the audio file will be deleted after
+            combining with the video.
+        time_oversample (int): Number of spectrogram columns per window
+            length. The window hop is ``nperseg // time_oversample`` samples
+            (2 = 50% overlap, 4 = 75%, 8 = 87.5%). Smooths the image along
+            time; real time resolution is still set by `spec_win_dur`
+        freq_oversample (int): Zero-padding factor on top of the next power
+            of 2 of ``nperseg`` (1 = no extra padding, 2 = default, 4, ...).
+            Interpolates along frequency; real frequency resolution is still
+            ~``1 / spec_win_dur``
+            
     .. _Nyquist frequency: https://en.wikipedia.org/wiki/Nyquist_frequency
     """
 
@@ -128,42 +140,6 @@ def sonify(
     output_dir = Path(str(output_dir)).expanduser().resolve()
     if not output_dir.is_dir():
         raise FileNotFoundError(f'Directory {output_dir} does not exist!')
-
-    # See https://service.earthscope.org/irisws/fedcatalog/1/datacenters?format=html
-    client = RoutingClient('earthscope-federator')
-
-    print('Retrieving data...')
-    st = client.get_waveforms(
-        network=network,
-        station=station,
-        location=location,
-        channel=channel,
-        starttime=starttime - PAD,
-        endtime=endtime + PAD,
-    )
-    if not st:
-        raise_on_error(204, None)  # If Stream is empty, then raise FDSNNoDataException
-    print('Done')
-
-    # Merge Traces with the same IDs
-    st.merge(fill_value='interpolate')
-
-    if st.count() != 1:
-        warnings.warn('Stream contains more than one Trace. Using first entry!')
-        for tr in st:
-            print(tr.id)
-    tr = st[0]
-
-    # Now that we have just one Trace, get inventory (which has response info)
-    inv = client.get_stations(
-        network=tr.stats.network,
-        station=tr.stats.station,
-        location=tr.stats.location,
-        channel=tr.stats.channel,
-        starttime=tr.stats.starttime,
-        endtime=tr.stats.endtime,
-        level='response',
-    )
 
     # Adjust starttime so we have nice numbers in time box (carefully!)
     offset = np.abs(tr.stats.starttime - (starttime - PAD))  # [s]
@@ -205,9 +181,9 @@ def sonify(
     if not freqmin:
         freqmin = LOWEST_AUDIBLE_FREQUENCY / speed_up_factor
 
-    tr.remove_response(inventory=inv)  # Units are m/s OR Pa after response removal
-    tr.detrend('demean')
-    tr.taper(max_percentage=None, max_length=PAD / 2)  # Taper away some of PAD
+    # tr.remove_response(inventory=inv)  # Units are m/s OR Pa after response removal
+    # tr.detrend('demean')
+    # tr.taper(max_percentage=None, max_length=PAD / 2)  # Taper away some of PAD
     print(f'Applying {freqmin:g}–{freqmax:g} Hz bandpass')
     tr.filter('bandpass', freqmin=freqmin, freqmax=freqmax, zerophase=True)
 
@@ -262,6 +238,7 @@ def sonify(
     matplotlib.rcParams['mathtext.fontset'] = 'custom'
     matplotlib.rcParams['font.size'] = 11.0
 
+    print(time_oversample, freq_oversample)
     fig, *fargs = _spectrogram(
         tr,
         starttime,
@@ -274,6 +251,8 @@ def sonify(
         log,
         utc_offset is not None,
         resolution,
+        time_oversample,
+        freq_oversample,
     )
 
     # Create animation
@@ -311,6 +290,11 @@ def sonify(
     output_file = output_dir / f'{tr_id_str}_{speed_up_factor}x.mp4'
     _ffmpeg_combine(audio_file, video_file, output_file, call_str)
 
+    if save_audio:
+        audio_output_file = output_dir / f'{tr_id_str}_{speed_up_factor}x.wav'
+        audio_file.replace(audio_output_file)
+        print(f'Audio saved as {audio_output_file}')
+
     # Clean up temporary directory, just to be safe
     temp_dir.cleanup()
 
@@ -327,6 +311,8 @@ def _spectrogram(
     log,
     is_local_time,
     resolution,
+    time_oversample,
+    freq_oversample,    
 ):
     """
     Make a combination waveform and spectrogram plot for an infrasound or
@@ -346,6 +332,14 @@ def _spectrogram(
         log (bool): See docstring for :func:`~sonify.sonify`
         is_local_time (bool): Passed to :class:`_UTCDateFormatter`
         resolution (str): See docstring for :func:`~sonify.sonify`
+        time_oversample (int): Number of spectrogram columns per window
+            length. The window hop is ``nperseg // time_oversample`` samples
+            (2 = 50% overlap, 4 = 75%, 8 = 87.5%). Smooths the image along
+            time; real time resolution is still set by `spec_win_dur`
+        freq_oversample (int): Zero-padding factor on top of the next power
+            of 2 of ``nperseg`` (1 = no extra padding, 2 = default, 4, ...).
+            Interpolates along frequency; real frequency resolution is still
+            ~``1 / spec_win_dur``
 
     Returns:
         Tuple of (`fig`, `spec_line`, `wf_line`, `time_box`, `wf_progress`)
@@ -365,10 +359,16 @@ def _spectrogram(
 
     fs = tr.stats.sampling_rate
     nperseg = int(spec_win_dur * fs)  # Samples
-    nfft = np.power(2, int(np.ceil(np.log2(nperseg))) + 1)  # Pad fft with zeroes
+
+    # Time oversampling: hop = nperseg / time_oversample
+    hop = max(1, nperseg // int(time_oversample))
+    noverlap = nperseg - hop
+
+    # Frequency oversampling: next power of 2, times freq_oversample (zero-padding)
+    nfft = int(2 ** int(np.ceil(np.log2(nperseg)))) * int(freq_oversample)
 
     f, t, sxx = signal.spectrogram(
-        tr.data, fs, window='hann', nperseg=nperseg, noverlap=nperseg // 2, nfft=nfft
+        tr.data, fs, window='hann', nperseg=nperseg, noverlap=noverlap, nfft=nfft
     )
 
     # [dB rel. (ref_val <ref_val_unit>)^2 Hz^-1]
